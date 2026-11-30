@@ -1,0 +1,82 @@
+name: Build patched claw-server
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "claw-server version to build (match your app's current server)"
+        default: "0.0.104"
+        required: true
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ inputs.version }}
+      RUST_TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CLAW_PLAYWRIGHT_RUN: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: browseros-ai/browseros
+          ref: claw-server/v${{ inputs.version }}
+          sparse-checkout: packages/browseros-agent
+          fetch-depth: 1
+
+      - name: Patch - keep ultrafast on in release builds
+        working-directory: packages/browseros-agent/apps/claw-server
+        run: |
+          set -euo pipefail
+          old='cfg!(debug_assertions) && std::env::var_os("CLAW_SERVER_ULTRAFAST").is_some()'
+          grep -qF "$old" src/main.rs || { echo "::error::patch target not found"; exit 1; }
+          python3 - "$old" <<'PY'
+          import sys, pathlib
+          p = pathlib.Path("src/main.rs")
+          p.write_text(p.read_text().replace(sys.argv[1], "true", 1))
+          PY
+          grep -n "ultrafast.pin_on" -B1 src/main.rs
+
+      - name: Stamp version
+        working-directory: packages/browseros-agent
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import os, re, pathlib
+          v = os.environ["VERSION"]
+          t = pathlib.Path("apps/claw-server/Cargo.toml")
+          t.write_text(re.sub(r'(?m)^version = "[^"]+"', f'version = "{v}"', t.read_text(), count=1))
+          l = pathlib.Path("Cargo.lock")
+          l.write_text(re.sub(r'(name = "claw-server"\nversion = )"[^"]+"', rf'\g<1>"{v}"', l.read_text(), count=1))
+          PY
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/browseros-agent
+
+      - name: Build
+        working-directory: packages/browseros-agent
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$RUST_TARGET"
+          cargo build --release --locked --target "$RUST_TARGET" -p claw-server --bin browseros-claw-server-rs
+          bin="target/$RUST_TARGET/release/browseros-claw-server-rs"
+          "$bin" --version
+
+      - name: Package resources dir
+        working-directory: packages/browseros-agent
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/out/resources"
+          mkdir -p "$out/bin" "$out/skills/browserclaw"
+          cp "target/$RUST_TARGET/release/browseros-claw-server-rs" "$out/bin/browseros-claw-server"
+          chmod 755 "$out/bin/browseros-claw-server"
+          cp resources/skills/browserclaw/SKILL.md "$out/skills/browserclaw/SKILL.md"
+          cd "$GITHUB_WORKSPACE/out" && zip -r "claw-server-ultrafast-${VERSION}-darwin-arm64.zip" resources
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claw-server-ultrafast-${{ inputs.version }}-darwin-arm64
+          path: out/*.zip
